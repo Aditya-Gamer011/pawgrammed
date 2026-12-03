@@ -5,6 +5,8 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import 'dotenv/config';
 
+const fetch = (url, options = {}) => globalThis.fetch(url, { signal: AbortSignal.timeout(15000), ...options });
+
 const app = express();
 app.set('trust proxy', 1);
 const port = process.env.PORT || 3000;
@@ -20,9 +22,48 @@ const SHOP_ITEMS_FILE = path.join(DATA_DIR, 'shop_items.json');
 const UNIFIED_OUTBOX_FILE = path.join(DATA_DIR, 'unified_outbox.json');
 const UPLOADS_DIR = IS_VERCEL ? path.join('/tmp', 'pawgrammed-uploads', 'screenshots') : path.resolve('uploads', 'screenshots');
 
-app.use(express.urlencoded({ extended: true, limit: '20mb' }));
-app.use(express.json({ limit: '20mb' }));
+app.use(['/api/upload', '/api/projects'], express.json({ limit: '12mb' }));
+app.use(express.json({ limit: '200kb' }));
+app.use(express.urlencoded({ extended: true, limit: '200kb' }));
 app.use(cookieParser());
+app.use((req, res, next) => {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Content-Security-Policy', "base-uri 'self'; object-src 'none'; frame-ancestors 'none'");
+    if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=15552000');
+    next();
+});
+
+const rateBuckets = new Map();
+function rateLimit(name, limit, windowMs) {
+    return (req, res, next) => {
+        const key = `${name}:${req.ip}`;
+        const now = Date.now();
+        let bucket = rateBuckets.get(key);
+        if (!bucket || now > bucket.reset) {
+            bucket = { count: 0, reset: now + windowMs };
+            rateBuckets.set(key, bucket);
+        }
+        bucket.count++;
+        if (bucket.count > limit) {
+            res.setHeader('Retry-After', Math.ceil((bucket.reset - now) / 1000));
+            return res.status(429).json({ error: 'rate_limited', message: 'Slow down a little and try again in a minute.' });
+        }
+        next();
+    };
+}
+setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of rateBuckets) {
+        if (now > bucket.reset) rateBuckets.delete(key);
+    }
+}, 60 * 1000).unref();
+
+const writeLimiter = rateLimit('write', 60, 60 * 1000);
+app.use('/api', (req, res, next) => (req.method === 'GET' ? next() : writeLimiter(req, res, next)));
+app.use(['/api/upload', '/api/shop/order'], rateLimit('heavy', 15, 60 * 1000));
+app.use(['/login', '/auth'], rateLimit('auth', 30, 60 * 1000));
 
 const DEFAULT_SHOP_ITEMS = [
     {
@@ -143,94 +184,103 @@ async function ensureDataFiles() {
     await fs.mkdir(UPLOADS_DIR, { recursive: true });
 }
 
-async function loadOrders() {
+// Every request shares one in-memory copy per data file. Without this, two requests
+// each load their own copy and the slower one saves stale data over the other's changes.
+const stores = new Map();
+
+async function readStore(file, fallback) {
     await ensureDataFiles();
+    let mtime = 0;
     try {
-        const data = await fs.readFile(ORDERS_FILE, 'utf-8');
-        return JSON.parse(data || '[]');
+        mtime = (await fs.stat(file)).mtimeMs;
+    } catch {}
+    const entry = stores.get(file);
+    if (entry && (entry.pending > 0 || entry.mtime === mtime)) return entry.value;
+    let value;
+    try {
+        value = JSON.parse((await fs.readFile(file, 'utf-8')) || 'null') ?? fallback();
     } catch {
-        return [];
+        value = fallback();
     }
+    const current = stores.get(file);
+    if (current && (current !== entry || current.pending > 0)) return current.value;
+    stores.set(file, { value, mtime, pending: 0, chain: Promise.resolve() });
+    return value;
+}
+
+async function writeStore(file, value) {
+    await ensureDataFiles();
+    let entry = stores.get(file);
+    if (!entry) {
+        entry = { value, mtime: 0, pending: 0, chain: Promise.resolve() };
+        stores.set(file, entry);
+    }
+    entry.value = value;
+    entry.pending++;
+    const run = entry.chain.then(async () => {
+        const json = JSON.stringify(entry.value, null, 2);
+        const tmp = `${file}.${process.pid}.tmp`;
+        try {
+            await fs.writeFile(tmp, json, 'utf-8');
+            await fs.rename(tmp, file);
+        } catch {
+            await fs.writeFile(file, json, 'utf-8');
+            await fs.rm(tmp, { force: true });
+        }
+        entry.mtime = (await fs.stat(file)).mtimeMs;
+    }).finally(() => {
+        entry.pending--;
+    });
+    entry.chain = run.catch(() => {});
+    return run;
+}
+
+async function loadOrders() {
+    return readStore(ORDERS_FILE, () => []);
 }
 
 async function saveOrders(orders) {
-    await ensureDataFiles();
-    await fs.writeFile(ORDERS_FILE, JSON.stringify(orders, null, 2), 'utf-8');
+    return writeStore(ORDERS_FILE, orders);
 }
 
 async function loadUsers() {
-    await ensureDataFiles();
-    try {
-        const data = await fs.readFile(USERS_FILE, 'utf-8');
-        return JSON.parse(data || '[]');
-    } catch {
-        return [];
-    }
+    return readStore(USERS_FILE, () => []);
 }
 
 async function saveUsers(users) {
-    await ensureDataFiles();
-    await fs.writeFile(USERS_FILE, JSON.stringify(users, null, 2), 'utf-8');
+    return writeStore(USERS_FILE, users);
 }
 
 async function loadSessions() {
-    await ensureDataFiles();
-    try {
-        const data = await fs.readFile(SESSIONS_FILE, 'utf-8');
-        return JSON.parse(data || '{}');
-    } catch {
-        return {};
-    }
+    return readStore(SESSIONS_FILE, () => ({}));
 }
 
 async function saveSessions(sessions) {
-    await ensureDataFiles();
-    await fs.writeFile(SESSIONS_FILE, JSON.stringify(sessions, null, 2), 'utf-8');
+    return writeStore(SESSIONS_FILE, sessions);
 }
 
 async function loadProjects() {
-    await ensureDataFiles();
-    try {
-        const data = await fs.readFile(PROJECTS_FILE, 'utf-8');
-        return JSON.parse(data || '[]');
-    } catch {
-        return [];
-    }
+    return readStore(PROJECTS_FILE, () => []);
 }
 
 async function saveProjects(projects) {
-    await ensureDataFiles();
-    await fs.writeFile(PROJECTS_FILE, JSON.stringify(projects, null, 2), 'utf-8');
+    return writeStore(PROJECTS_FILE, projects);
 }
 
 async function loadEventConfig() {
-    await ensureDataFiles();
-    try {
-        const data = await fs.readFile(EVENT_CONFIG_FILE, 'utf-8');
-        return JSON.parse(data || JSON.stringify(DEFAULT_EVENT_CONFIG));
-    } catch {
-        return DEFAULT_EVENT_CONFIG;
-    }
+    return readStore(EVENT_CONFIG_FILE, () => ({ ...DEFAULT_EVENT_CONFIG }));
 }
 
 async function saveEventConfig(config) {
-    await ensureDataFiles();
-    await fs.writeFile(EVENT_CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    return writeStore(EVENT_CONFIG_FILE, config);
 }
 
 async function loadLedger() {
-    await ensureDataFiles();
-    try {
-        const data = await fs.readFile(LEDGER_FILE, 'utf-8');
-        return JSON.parse(data || '[]');
-    } catch {
-        return [];
-    }
+    return readStore(LEDGER_FILE, () => []);
 }
 
 async function saveLedger(ledger) {
-    await ensureDataFiles();
-    await fs.writeFile(LEDGER_FILE, JSON.stringify(ledger, null, 2), 'utf-8');
+    return writeStore(LEDGER_FILE, ledger);
 }
 
 async function recordLedger(userId, delta, reason, note = '', meta = {}) {
@@ -257,33 +307,19 @@ async function recordLedger(userId, delta, reason, note = '', meta = {}) {
 }
 
 async function loadShopItems() {
-    await ensureDataFiles();
-    try {
-        const data = await fs.readFile(SHOP_ITEMS_FILE, 'utf-8');
-        return JSON.parse(data || JSON.stringify(DEFAULT_SHOP_ITEMS));
-    } catch {
-        return DEFAULT_SHOP_ITEMS;
-    }
+    return readStore(SHOP_ITEMS_FILE, () => DEFAULT_SHOP_ITEMS.map(i => ({ ...i })));
 }
 
 async function saveShopItems(items) {
-    await ensureDataFiles();
-    await fs.writeFile(SHOP_ITEMS_FILE, JSON.stringify(items, null, 2), 'utf-8');
+    return writeStore(SHOP_ITEMS_FILE, items);
 }
 
 async function loadUnifiedOutbox() {
-    await ensureDataFiles();
-    try {
-        const data = await fs.readFile(UNIFIED_OUTBOX_FILE, 'utf-8');
-        return JSON.parse(data || '[]');
-    } catch {
-        return [];
-    }
+    return readStore(UNIFIED_OUTBOX_FILE, () => []);
 }
 
 async function saveUnifiedOutbox(outbox) {
-    await ensureDataFiles();
-    await fs.writeFile(UNIFIED_OUTBOX_FILE, JSON.stringify(outbox, null, 2), 'utf-8');
+    return writeStore(UNIFIED_OUTBOX_FILE, outbox);
 }
 
 function getAdminEmails() {
@@ -459,17 +495,20 @@ async function notifyProjectDecision(project, makerUser, decision, approvedHours
     }
 }
 
+const MAX_PROJECTS_PER_USER = 50;
+const SESSION_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
+
 async function getSessionUser(req) {
     const token = req.cookies?.paw_session;
     if (token) {
         const sessions = await loadSessions();
         const session = sessions[token];
-        if (session && session.userId) {
+        if (session && session.userId && Date.now() - (session.createdAt || 0) < SESSION_MAX_AGE) {
             const users = await loadUsers();
             const u = users.find(x => x.id === session.userId);
             if (u) {
-                if (isAdminUser(u) && u.role !== 'Admin') {
-                    u.role = 'Admin';
+                if (!isAdminUser(u) && u.role === 'Admin') {
+                    u.role = 'Maker';
                     await saveUsers(users);
                 }
                 return u;
@@ -477,6 +516,52 @@ async function getSessionUser(req) {
         }
     }
     return null;
+}
+
+function publicUser(user) {
+    if (!user) return user;
+    const { hca_access_token, hca_refresh_token, hackatime_access_token, ...rest } = user;
+    return rest;
+}
+
+function str(value, max = 5000) {
+    return typeof value === 'string' ? value.trim().slice(0, max) : '';
+}
+
+function httpUrl(value) {
+    const s = str(value, 2000);
+    if (!s) return '';
+    try {
+        const u = new URL(s);
+        return u.protocol === 'http:' || u.protocol === 'https:' ? s : null;
+    } catch {
+        return null;
+    }
+}
+
+function screenshotUrl(value) {
+    const s = str(value, 2000);
+    if (/^\/uploads\/screenshots\/[\w.-]+$/.test(s)) return s;
+    return httpUrl(s);
+}
+
+function cleanVariants(value) {
+    const list = (Array.isArray(value) ? value : String(value || '').split(',')).map(v => str(String(v), 60)).filter(Boolean);
+    return list.length ? list.slice(0, 20) : ['Default'];
+}
+
+function safeReturnTo(value) {
+    const s = typeof value === 'string' ? value : '';
+    return s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\') ? s : '/dashboard';
+}
+
+// The JSON "db" is read-modify-write across awaits, so paw balances need serializing
+// or parallel requests can double-spend / double-refund.
+let pawLock = Promise.resolve();
+function withPawLock(fn) {
+    const run = pawLock.then(fn, fn);
+    pawLock = run.catch(() => {});
+    return run;
 }
 
 app.get('/login', async (req, res) => {
@@ -489,6 +574,7 @@ app.get('/login', async (req, res) => {
     res.cookie('hca_state', state, {
         path: '/',
         httpOnly: true,
+        secure: req.secure,
         sameSite: 'lax',
         maxAge: 30 * 60 * 1000
     });
@@ -497,6 +583,7 @@ app.get('/login', async (req, res) => {
         res.cookie('hca_return_to', String(req.query.return_to), {
             path: '/',
             httpOnly: true,
+            secure: req.secure,
             sameSite: 'lax',
             maxAge: 30 * 60 * 1000
         });
@@ -527,10 +614,11 @@ app.get('/auth/hackatime', async (req, res) => {
         return res.redirect('/login');
     }
 
-    const state = `hackatime_${user.id}_${crypto.randomUUID()}`;
+    const state = `hackatime_${crypto.randomUUID()}`;
     res.cookie('hackatime_state', state, {
         path: '/',
         httpOnly: true,
+        secure: req.secure,
         sameSite: 'lax',
         maxAge: 15 * 60 * 1000
     });
@@ -539,6 +627,7 @@ app.get('/auth/hackatime', async (req, res) => {
     res.cookie('hackatime_redirect_uri', redirectUri, {
         path: '/',
         httpOnly: true,
+        secure: req.secure,
         sameSite: 'lax',
         maxAge: 15 * 60 * 1000
     });
@@ -620,31 +709,11 @@ async function handleHackatimeCallback(req, res) {
         return res.redirect(`/dashboard?hackatime_error=${encodeURIComponent(authError)}`);
     }
 
-    if (!code || !state || (savedState && state !== savedState)) {
+    if (!code || !state || !savedState || state !== savedState) {
         return res.redirect('/dashboard?hackatime_error=invalid_state');
     }
 
-    let sessionUser = await getSessionUser(req);
-    if (!sessionUser && typeof state === 'string' && state.startsWith('hackatime_')) {
-        const parts = state.split('_');
-        const userId = parts[1];
-        if (userId) {
-            const users = await loadUsers();
-            sessionUser = users.find(x => x.id === userId);
-            if (sessionUser) {
-                const sessionToken = crypto.randomUUID();
-                const sessions = await loadSessions();
-                sessions[sessionToken] = { userId: sessionUser.id, createdAt: Date.now() };
-                await saveSessions(sessions);
-                res.cookie('paw_session', sessionToken, {
-                    path: '/',
-                    httpOnly: true,
-                    sameSite: 'lax',
-                    maxAge: 30 * 24 * 60 * 60 * 1000
-                });
-            }
-        }
-    }
+    const sessionUser = await getSessionUser(req);
 
     if (!sessionUser) {
         return res.redirect('/login?error=must_login_first');
@@ -820,14 +889,13 @@ function parseHcaAddress(identity, userinfo, firstName, lastName, fullName) {
 }
 
 async function saveBase64Image(dataUri, prefix = 'screenshot') {
-    if (!dataUri || typeof dataUri !== 'string' || !dataUri.startsWith('data:image/')) {
-        return dataUri;
-    }
+    if (!dataUri || typeof dataUri !== 'string') return null;
     try {
-        const matches = dataUri.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
-        if (!matches) return dataUri;
+        const matches = dataUri.match(/^data:image\/(png|jpe?g|gif|webp);base64,(.+)$/i);
+        if (!matches) return null;
         const rawExt = matches[1].toLowerCase();
-        const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.replace('+xml', '');
+        const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
+        if (matches[2].length > 11 * 1024 * 1024) return null;
         const buffer = Buffer.from(matches[2], 'base64');
 
         if (process.env.CDN_TOKEN && process.env.CDN_TOKEN.trim()) {
@@ -859,7 +927,7 @@ async function saveBase64Image(dataUri, prefix = 'screenshot') {
         return `${baseUrl}/uploads/screenshots/${filename}`;
     } catch (e) {
         console.error('Error saving image:', e.message);
-        return dataUri;
+        return null;
     }
 }
 
@@ -1251,9 +1319,9 @@ async function reconcileProjectPaws(project, decision, approvedHours, awardedPaw
 
     let targetPaws = 0;
     if (decision === 'approved') {
-        const hours = Math.max(0.5, parseFloat(approvedHours) || project.hours_logged || 1);
+        const hours = Math.min(1000, Math.max(0.5, parseFloat(approvedHours) || project.hours_logged || 1));
         const multiplier = Math.max(0.1, eventConfig.multiplier || 1.0);
-        let paws = parseInt(awardedPaws, 10) || Math.round(hours * multiplier);
+        let paws = Math.max(0, parseInt(awardedPaws, 10) || Math.round(hours * multiplier));
         if (eventConfig.max_paws_cap && paws > eventConfig.max_paws_cap) {
             paws = eventConfig.max_paws_cap;
         }
@@ -1394,8 +1462,13 @@ app.get('/auth/callback', async (req, res) => {
 
         const avatar = slackAvatar || userinfo.picture || userinfo.avatar_url || 'images/rex_main_front.png';
 
+        if (!hcaId) {
+            return res.redirect('/?error=identity_unavailable');
+        }
+
         const users = await loadUsers();
-        let user = users.find(u => (hcaId && u.hca_id === hcaId) || (email && u.email.toLowerCase() === email) || (slackId && u.slack_id === slackId));
+        let user = users.find(u => u.hca_id === hcaId)
+            || users.find(u => !u.hca_id && ((email && (u.email || '').toLowerCase() === email) || (slackId && u.slack_id === slackId)));
         const now = new Date().toISOString();
 
         if (user) {
@@ -1466,6 +1539,9 @@ app.get('/auth/callback', async (req, res) => {
 
         const sessionToken = crypto.randomUUID();
         const sessions = await loadSessions();
+        for (const [token, session] of Object.entries(sessions)) {
+            if (Date.now() - (session?.createdAt || 0) >= SESSION_MAX_AGE) delete sessions[token];
+        }
         sessions[sessionToken] = {
             userId: user.id,
             createdAt: Date.now()
@@ -1475,11 +1551,12 @@ app.get('/auth/callback', async (req, res) => {
         res.cookie('paw_session', sessionToken, {
             path: '/',
             httpOnly: true,
+            secure: req.secure,
             sameSite: 'lax',
             maxAge: 30 * 24 * 60 * 60 * 1000
         });
 
-        const returnTo = req.cookies.hca_return_to || '/dashboard';
+        const returnTo = safeReturnTo(req.cookies.hca_return_to);
         res.clearCookie('hca_return_to', { path: '/' });
         res.redirect(returnTo);
     } catch (err) {
@@ -1491,7 +1568,7 @@ app.get('/auth/callback', async (req, res) => {
 app.get('/dashboard', async (req, res) => {
     let user = await getSessionUser(req);
     if (!user) {
-        if (process.env.NODE_ENV !== 'production' && req.query.dev === '1') {
+        if (process.env.DEV_LOGIN === '1' && process.env.NODE_ENV !== 'production' && !IS_VERCEL && req.query.dev === '1') {
             const users = await loadUsers();
             if (users.length > 0) {
                 user = users[0];
@@ -1502,6 +1579,7 @@ app.get('/dashboard', async (req, res) => {
                 res.cookie('paw_session', sessionToken, {
                     path: '/',
                     httpOnly: true,
+                    secure: req.secure,
                     sameSite: 'lax',
                     maxAge: 30 * 24 * 60 * 60 * 1000
                 });
@@ -1533,7 +1611,7 @@ app.get('/api/me', async (req, res) => {
     }
 
     const userWithStats = {
-        ...user,
+        ...publicUser(user),
         project_count: userProjects.length,
         shipped: userProjects.filter(p => p.status === 'submitted' || p.status === 'approved').length,
         max_project_seconds: maxProjectSeconds,
@@ -1595,7 +1673,7 @@ app.post('/api/user/sync-hca-address', async (req, res) => {
                     users[idx].address = addressObj;
                     users[idx].shipping_address = shippingAddress;
                     await saveUsers(users);
-                    return res.json({ ok: true, address: addressObj, shipping_address: shippingAddress, user: users[idx] });
+                    return res.json({ ok: true, address: addressObj, shipping_address: shippingAddress, user: publicUser(users[idx]) });
                 }
             }
         } catch (e) {
@@ -1659,7 +1737,7 @@ app.post('/api/settings', async (req, res) => {
     }
 
     await saveUsers(users);
-    res.json({ ok: true, user: users[idx] });
+    res.json({ ok: true, user: publicUser(users[idx]) });
 });
 
 app.get('/api/hackatime/projects', async (req, res) => {
@@ -1740,9 +1818,9 @@ app.post('/api/hackatime/sync', async (req, res) => {
                 await saveProjects(allProjects);
             }
 
-            return res.json({ ok: true, user: users[idx], projects: projectsList });
+            return res.json({ ok: true, user: publicUser(users[idx]), projects: projectsList });
         }
-        res.json({ ok: true, user, projects: projectsList });
+        res.json({ ok: true, user: publicUser(user), projects: projectsList });
     } catch (err) {
         console.error('Hackatime sync error:', err);
         res.status(500).json({ error: 'server_error' });
@@ -1763,9 +1841,9 @@ app.post('/api/hackatime/disconnect', async (req, res) => {
         users[idx].hackatime_key = '';
         users[idx].hackatime_projects_cache = [];
         await saveUsers(users);
-        return res.json({ ok: true, user: users[idx] });
+        return res.json({ ok: true, user: publicUser(users[idx]) });
     }
-    res.json({ ok: true, user });
+    res.json({ ok: true, user: publicUser(user) });
 });
 
 app.get('/api/admin/people', async (req, res) => {
@@ -1794,6 +1872,19 @@ app.get('/api/admin/people', async (req, res) => {
 
     res.json({ people });
 });
+
+function findClaimedHackatimeTag(projects, userId, projectId, tags) {
+    const wanted = new Map(tags.map(t => [t.toLowerCase(), t]));
+    for (const p of projects) {
+        if (p.user_id !== userId || p.id === projectId || p.status === 'rejected') continue;
+        const pTags = Array.isArray(p.hackatime_projects) ? p.hackatime_projects : String(p.hackatime_project || '').split(',');
+        for (const t of pTags) {
+            const hit = wanted.get(String(t).trim().toLowerCase());
+            if (hit) return hit;
+        }
+    }
+    return null;
+}
 
 async function handleGetUserProjects(req, res) {
     const user = await getSessionUser(req);
@@ -1833,6 +1924,9 @@ app.post('/api/upload', async (req, res) => {
         return res.status(400).json({ error: 'missing_image' });
     }
     const url = await saveBase64Image(image, 'screenshot');
+    if (!url) {
+        return res.status(400).json({ error: 'invalid_image', message: 'Screenshot must be a PNG, JPG, GIF or WebP image.' });
+    }
     res.json({ ok: true, url });
 });
 
@@ -1853,11 +1947,17 @@ app.post('/api/projects', async (req, res) => {
         update_description
     } = req.body;
 
-    if (!title || !title.trim()) {
+    if (!str(title)) {
         return res.status(400).json({ error: 'title_required' });
     }
 
-    if (Boolean(is_prior_project) && (!update_description || !update_description.trim())) {
+    const repoUrl = httpUrl(repo_url);
+    const demoUrl = httpUrl(demo_url);
+    if (repoUrl === null || demoUrl === null) {
+        return res.status(400).json({ error: 'invalid_url', message: 'Links must start with http:// or https://' });
+    }
+
+    if (Boolean(is_prior_project) && !str(update_description)) {
         return res.status(400).json({ error: 'update_description_required', message: 'Update description is required for prior projects.' });
     }
 
@@ -1869,7 +1969,11 @@ app.post('/api/projects', async (req, res) => {
     } else if (typeof req.body.hackatime_project_name === 'string' && req.body.hackatime_project_name.trim()) {
         htProjects = req.body.hackatime_project_name.split(',').map(s => s.trim()).filter(Boolean);
     }
-    htProjects = Array.from(new Set(htProjects));
+    htProjects = Array.from(new Set(htProjects.map(t => t.slice(0, 100)))).slice(0, 20);
+    const takenTag = findClaimedHackatimeTag(await loadProjects(), user.id, null, htProjects);
+    if (takenTag) {
+        return res.status(400).json({ error: 'hackatime_project_taken', message: `"${takenTag}" is already attached to another of your projects.` });
+    }
 
     let calculatedHours = 0;
     let totalSecs = 0;
@@ -1898,25 +2002,32 @@ app.post('/api/projects', async (req, res) => {
     }
 
     let finalScreenshot = typeof screenshot_url === 'string' ? screenshot_url.trim() : '';
-    if (finalScreenshot.startsWith('data:image/')) {
-        finalScreenshot = await saveBase64Image(finalScreenshot, 'screenshot');
+    finalScreenshot = finalScreenshot.startsWith('data:') ? await saveBase64Image(finalScreenshot, 'screenshot') : screenshotUrl(finalScreenshot);
+    if (finalScreenshot === null) {
+        return res.status(400).json({ error: 'invalid_screenshot', message: 'Screenshot must be a PNG, JPG, GIF or WebP image.' });
     }
 
     const projects = await loadProjects();
+    if (findClaimedHackatimeTag(projects, user.id, null, htProjects)) {
+        return res.status(400).json({ error: 'hackatime_project_taken', message: 'One of those Hackatime projects is already attached to another of your projects.' });
+    }
+    if (projects.filter(p => p.user_id === user.id).length >= MAX_PROJECTS_PER_USER) {
+        return res.status(400).json({ error: 'too_many_projects', message: `You can have at most ${MAX_PROJECTS_PER_USER} projects.` });
+    }
     const newProject = {
         id: `proj_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
         user_id: user.id,
         maker_name: user.name || user.nickname || 'Maker',
         maker_email: user.email || '',
         maker_avatar: user.avatar_url || 'images/rex_main_front.png',
-        title: title.trim(),
-        description: (description || '').trim(),
-        repo_url: (repo_url || '').trim(),
-        demo_url: (demo_url || '').trim(),
+        title: str(title, 200),
+        description: str(description),
+        repo_url: repoUrl,
+        demo_url: demoUrl,
         screenshot_url: finalScreenshot,
-        ai_declaration: typeof ai_declaration === 'string' ? ai_declaration.trim() : '',
+        ai_declaration: str(ai_declaration),
         is_prior_project: Boolean(is_prior_project),
-        update_description: typeof update_description === 'string' ? update_description.trim() : '',
+        update_description: str(update_description),
         hackatime_projects: htProjects,
         hackatime_project: htProjects.join(', '),
         hackatime_project_name: htProjects.join(', '),
@@ -1949,6 +2060,9 @@ app.put('/api/projects/:id', async (req, res) => {
     if (idx === -1) {
         return res.status(404).json({ error: 'project_not_found' });
     }
+    if (user.role !== 'Admin' && ['submitted', 'approved'].includes(projects[idx].status)) {
+        return res.status(400).json({ error: 'project_locked', message: 'This project is under review or approved and can no longer be edited.' });
+    }
 
     const {
         title,
@@ -1961,22 +2075,24 @@ app.put('/api/projects/:id', async (req, res) => {
         update_description
     } = req.body;
 
-    if (title !== undefined) projects[idx].title = title.trim();
-    if (description !== undefined) projects[idx].description = description.trim();
-    if (repo_url !== undefined) projects[idx].repo_url = repo_url.trim();
-    if (demo_url !== undefined) projects[idx].demo_url = demo_url.trim();
-    if (screenshot_url !== undefined) {
-        let sc = String(screenshot_url).trim();
-        if (sc.startsWith('data:image/')) {
-            sc = await saveBase64Image(sc, 'screenshot');
-        }
-        projects[idx].screenshot_url = sc;
+    const repoUrl = repo_url !== undefined ? httpUrl(repo_url) : undefined;
+    const demoUrl = demo_url !== undefined ? httpUrl(demo_url) : undefined;
+    if (repoUrl === null || demoUrl === null) {
+        return res.status(400).json({ error: 'invalid_url', message: 'Links must start with http:// or https://' });
     }
-    if (ai_declaration !== undefined) projects[idx].ai_declaration = String(ai_declaration).trim();
-    if (is_prior_project !== undefined) projects[idx].is_prior_project = Boolean(is_prior_project);
-    if (update_description !== undefined) projects[idx].update_description = String(update_description).trim();
+    let sc;
+    if (screenshot_url !== undefined) {
+        sc = String(screenshot_url).trim();
+        sc = sc.startsWith('data:') ? await saveBase64Image(sc, 'screenshot') : screenshotUrl(sc);
+        if (sc === null) {
+            return res.status(400).json({ error: 'invalid_screenshot', message: 'Screenshot must be a PNG, JPG, GIF or WebP image.' });
+        }
+    }
 
-    if (projects[idx].is_prior_project && (!projects[idx].update_description || !projects[idx].update_description.trim())) {
+    const project = projects[idx];
+    const nextPrior = is_prior_project !== undefined ? Boolean(is_prior_project) : Boolean(project.is_prior_project);
+    const nextUpdateDesc = update_description !== undefined ? str(update_description) : str(project.update_description);
+    if (nextPrior && !nextUpdateDesc) {
         return res.status(400).json({ error: 'update_description_required', message: 'Update description is required for prior projects.' });
     }
 
@@ -1989,18 +2105,11 @@ app.put('/api/projects/:id', async (req, res) => {
         htProjects = req.body.hackatime_project_name.split(',').map(s => s.trim()).filter(Boolean);
     }
 
+    let totalSecs = 0;
     if (htProjects !== null) {
-        htProjects = Array.from(new Set(htProjects));
-        projects[idx].hackatime_projects = htProjects;
-        projects[idx].hackatime_project = htProjects.join(', ');
-        projects[idx].hackatime_project_name = htProjects.join(', ');
-
-        let calculatedHours = 0;
-        let totalSecs = 0;
-        const projectOwnerId = projects[idx].user_id;
+        htProjects = Array.from(new Set(htProjects.map(t => t.slice(0, 100)))).slice(0, 20);
         const users = await loadUsers();
-        const owner = users.find(u => u.id === projectOwnerId) || user;
-
+        const owner = users.find(u => u.id === project.user_id) || user;
         if (owner && owner.hackatime_access_token) {
             let htList = owner.hackatime_projects_cache || [];
             try {
@@ -2016,17 +2125,45 @@ app.put('/api/projects/:id', async (req, res) => {
                     totalSecs += (p.total_seconds || 0);
                 }
             }
-            calculatedHours = Number((totalSecs / 3600).toFixed(1));
         }
-        projects[idx].seconds_logged = totalSecs;
-        projects[idx].hours_logged = calculatedHours;
+    }
+
+    // The awaits above let other requests run, so re-check before touching the shared project.
+    if (!projects.includes(project)) {
+        return res.status(404).json({ error: 'project_not_found' });
+    }
+    if (user.role !== 'Admin' && ['submitted', 'approved'].includes(project.status)) {
+        return res.status(400).json({ error: 'project_locked', message: 'This project is under review or approved and can no longer be edited.' });
+    }
+    if (htProjects !== null) {
+        const takenTag = findClaimedHackatimeTag(projects, project.user_id, project.id, htProjects);
+        if (takenTag) {
+            return res.status(400).json({ error: 'hackatime_project_taken', message: `"${takenTag}" is already attached to another of your projects.` });
+        }
+    }
+
+    if (title !== undefined && str(title)) project.title = str(title, 200);
+    if (description !== undefined) project.description = str(description);
+    if (repoUrl !== undefined) project.repo_url = repoUrl;
+    if (demoUrl !== undefined) project.demo_url = demoUrl;
+    if (sc !== undefined) project.screenshot_url = sc;
+    if (ai_declaration !== undefined) project.ai_declaration = str(ai_declaration);
+    project.is_prior_project = nextPrior;
+    project.update_description = nextUpdateDesc;
+
+    if (htProjects !== null) {
+        project.hackatime_projects = htProjects;
+        project.hackatime_project = htProjects.join(', ');
+        project.hackatime_project_name = htProjects.join(', ');
+        project.seconds_logged = totalSecs;
+        project.hours_logged = Number((totalSecs / 3600).toFixed(1));
     } else if (req.body.hours_logged !== undefined && user.role === 'Admin') {
-        projects[idx].hours_logged = Math.max(0, parseFloat(req.body.hours_logged) || 0);
-        projects[idx].seconds_logged = Math.round(projects[idx].hours_logged * 3600);
+        project.hours_logged = Math.min(1000, Math.max(0, parseFloat(req.body.hours_logged) || 0));
+        project.seconds_logged = Math.round(project.hours_logged * 3600);
     }
 
     await saveProjects(projects);
-    res.json({ ok: true, project: projects[idx] });
+    res.json({ ok: true, project });
 });
 
 app.delete('/api/projects/:id', async (req, res) => {
@@ -2039,6 +2176,9 @@ app.delete('/api/projects/:id', async (req, res) => {
     const idx = projects.findIndex(p => p.id === req.params.id && (p.user_id === user.id || user.role === 'Admin'));
     if (idx === -1) {
         return res.status(404).json({ error: 'project_not_found' });
+    }
+    if (user.role !== 'Admin' && projects[idx].status === 'approved') {
+        return res.status(400).json({ error: 'project_locked', message: 'Approved projects can not be deleted.' });
     }
 
     projects.splice(idx, 1);
@@ -2125,6 +2265,9 @@ app.post('/api/projects/:id/submit', async (req, res) => {
 });
 
 app.get('/api/explore/projects', async (req, res) => {
+    if (!await getSessionUser(req)) {
+        return res.status(401).json({ error: 'unauthorized' });
+    }
     const projects = await loadProjects();
     const approved = projects
         .filter(p => p.status === 'approved')
@@ -2164,7 +2307,7 @@ app.get('/api/admin/submissions', async (req, res) => {
     res.json({ submissions: list });
 });
 
-app.post('/api/admin/submissions/:id/review', async (req, res) => {
+app.post('/api/admin/submissions/:id/review', (req, res) => withPawLock(async () => {
     const user = await getSessionUser(req);
     if (!user) {
         return res.status(401).json({ error: 'unauthorized' });
@@ -2178,7 +2321,7 @@ app.post('/api/admin/submissions/:id/review', async (req, res) => {
         return res.status(400).json({ error: 'invalid_decision' });
     }
 
-    const note = (noteToMaker || req.body.feedback || '').trim();
+    const note = str(noteToMaker) || str(req.body.feedback);
     if (decision !== 'approved' && !note) {
         return res.status(400).json({ error: 'note_required', message: 'Please provide feedback for the maker explaining what is needed or why it was not approved.' });
     }
@@ -2238,7 +2381,7 @@ app.post('/api/admin/submissions/:id/review', async (req, res) => {
     }
 
     res.json({ ok: true, project });
-});
+}));
 
 app.get('/api/event/config', async (req, res) => {
     const config = await loadEventConfig();
@@ -2262,15 +2405,15 @@ app.post('/api/admin/event/config', async (req, res) => {
     const current = await loadEventConfig();
     const updated = {
         ...current,
-        event_name: req.body.event_name !== undefined ? req.body.event_name.trim() : current.event_name,
+        event_name: str(req.body.event_name, 100) || current.event_name,
         submissions_open: req.body.submissions_open !== undefined ? Boolean(req.body.submissions_open) : current.submissions_open,
         resubmissions_open: req.body.resubmissions_open !== undefined ? Boolean(req.body.resubmissions_open) : current.resubmissions_open,
-        start_date: req.body.start_date || current.start_date,
-        end_date: req.body.end_date || current.end_date,
-        multiplier: parseFloat(req.body.multiplier) || current.multiplier,
-        max_paws_cap: parseInt(req.body.max_paws_cap, 10) || current.max_paws_cap,
-        announcement: req.body.announcement !== undefined ? req.body.announcement.trim() : current.announcement,
-        announcement_banner: req.body.announcement !== undefined ? req.body.announcement.trim() : current.announcement,
+        start_date: str(req.body.start_date, 30) || current.start_date,
+        end_date: str(req.body.end_date, 30) || current.end_date,
+        multiplier: parseFloat(req.body.multiplier) > 0 ? parseFloat(req.body.multiplier) : current.multiplier,
+        max_paws_cap: parseInt(req.body.max_paws_cap, 10) > 0 ? parseInt(req.body.max_paws_cap, 10) : current.max_paws_cap,
+        announcement: req.body.announcement !== undefined ? str(req.body.announcement, 500) : current.announcement,
+        announcement_banner: req.body.announcement !== undefined ? str(req.body.announcement, 500) : current.announcement,
         updated_at: new Date().toISOString()
     };
 
@@ -2428,7 +2571,7 @@ app.post('/api/admin/shop/items', async (req, res) => {
     }
 
     const { name, price, hours, image, variants, desc, in_stock } = req.body;
-    if (!name || !price) {
+    if (!str(name) || !(parseInt(price, 10) > 0)) {
         return res.status(400).json({ error: 'missing_fields' });
     }
 
@@ -2436,13 +2579,13 @@ app.post('/api/admin/shop/items', async (req, res) => {
     const newItem = {
         id: `item_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`,
         number: String(items.length + 1).padStart(2, '0'),
-        name: name.trim(),
-        price: parseInt(price, 10) || 1,
-        hours: parseInt(hours, 10) || parseInt(price, 10) || 1,
-        image: image || 'images/catears.jpg',
-        variants: Array.isArray(variants) ? variants : (variants ? String(variants).split(',').map(s => s.trim()) : ['Default']),
+        name: str(name, 100),
+        price: parseInt(price, 10),
+        hours: Math.max(1, parseInt(hours, 10) || parseInt(price, 10)),
+        image: str(image, 2000) || 'images/catears.jpg',
+        variants: cleanVariants(variants),
         in_stock: in_stock !== undefined ? Boolean(in_stock) : true,
-        desc: (desc || '').trim()
+        desc: str(desc, 1000)
     };
 
     items.push(newItem);
@@ -2466,12 +2609,12 @@ app.put('/api/admin/shop/items/:id', async (req, res) => {
     }
 
     const { name, price, hours, image, variants, desc, in_stock } = req.body;
-    if (name !== undefined) items[idx].name = name.trim();
-    if (price !== undefined) items[idx].price = parseInt(price, 10) || items[idx].price;
-    if (hours !== undefined) items[idx].hours = parseInt(hours, 10) || items[idx].hours;
-    if (image !== undefined) items[idx].image = image.trim();
-    if (variants !== undefined) items[idx].variants = Array.isArray(variants) ? variants : String(variants).split(',').map(s => s.trim());
-    if (desc !== undefined) items[idx].desc = desc.trim();
+    if (str(name)) items[idx].name = str(name, 100);
+    if (parseInt(price, 10) > 0) items[idx].price = parseInt(price, 10);
+    if (parseInt(hours, 10) > 0) items[idx].hours = parseInt(hours, 10);
+    if (str(image)) items[idx].image = str(image, 2000);
+    if (variants !== undefined) items[idx].variants = cleanVariants(variants);
+    if (desc !== undefined) items[idx].desc = str(desc, 1000);
     if (in_stock !== undefined) items[idx].in_stock = Boolean(in_stock);
 
     await saveShopItems(items);
@@ -2498,13 +2641,13 @@ app.delete('/api/admin/shop/items/:id', async (req, res) => {
     res.json({ ok: true });
 });
 
-app.post('/api/shop/order', async (req, res) => {
+app.post('/api/shop/order', (req, res) => withPawLock(async () => {
     let user = await getSessionUser(req);
     if (!user) {
         return res.status(401).json({ error: 'unauthorized' });
     }
 
-    const { itemId, variant, quantity, address, notes } = req.body;
+    const { itemId, quantity, address, notes } = req.body;
     const items = await loadShopItems();
     const item = items.find(i => i.id === itemId);
     if (!item) {
@@ -2515,12 +2658,18 @@ app.post('/api/shop/order', async (req, res) => {
         return res.status(400).json({ error: 'item_out_of_stock', message: 'This reward is currently out of stock.' });
     }
 
-    const shippingAddress = (address || user.shipping_address || '').trim();
+    const variants = Array.isArray(item.variants) && item.variants.length ? item.variants : ['Default'];
+    const variant = req.body.variant === undefined ? variants[0] : req.body.variant;
+    if (!variants.includes(variant)) {
+        return res.status(400).json({ error: 'invalid_variant', message: 'Pick one of the listed variants.' });
+    }
+
+    const shippingAddress = str(address, 300) || str(user.shipping_address, 300);
     if (!shippingAddress) {
         return res.status(400).json({ error: 'address_required', message: 'A shipping address is required to place an order.' });
     }
 
-    const qty = Math.max(1, parseInt(quantity, 10) || 1);
+    const qty = Math.min(10, Math.max(1, parseInt(quantity, 10) || 1));
     const totalCost = item.price * qty;
 
     const users = await loadUsers();
@@ -2554,12 +2703,12 @@ app.post('/api/shop/order', async (req, res) => {
         item_id: item.id,
         item_name: item.name,
         item_image: item.image,
-        variant: variant || (item.variants && item.variants[0]) || 'Default',
+        variant: variant,
         quantity: qty,
         unit_price: item.price,
         total_paws: totalCost,
         address: shippingAddress,
-        notes: (notes || '').trim(),
+        notes: str(notes, 500),
         status: 'pending',
         tracking_number: '',
         created_at: new Date().toISOString()
@@ -2568,8 +2717,8 @@ app.post('/api/shop/order', async (req, res) => {
     await saveOrders(orders);
     await recordLedger(user.id, -totalCost, 'shop_order', `Ordered ${qty}x ${item.name} (${variant || 'Default'})`, { orderId: newOrder.id });
 
-    res.json({ ok: true, order: newOrder, newBalance: user.pawprints, user });
-});
+    res.json({ ok: true, order: newOrder, newBalance: user.pawprints, user: publicUser(user) });
+}));
 
 app.get('/api/orders', async (req, res) => {
     const user = await getSessionUser(req);
@@ -2582,7 +2731,7 @@ app.get('/api/orders', async (req, res) => {
     res.json({ orders: myOrders });
 });
 
-app.post('/api/orders/:id/cancel', async (req, res) => {
+app.post('/api/orders/:id/cancel', (req, res) => withPawLock(async () => {
     const user = await getSessionUser(req);
     if (!user) {
         return res.status(401).json({ error: 'unauthorized' });
@@ -2612,7 +2761,7 @@ app.post('/api/orders/:id/cancel', async (req, res) => {
 
     await saveOrders(orders);
     res.json({ ok: true, order, newBalance: uIdx !== -1 ? users[uIdx].pawprints : user.pawprints });
-});
+}));
 
 app.get('/api/admin/orders', async (req, res) => {
     const user = await getSessionUser(req);
@@ -2627,7 +2776,7 @@ app.get('/api/admin/orders', async (req, res) => {
     res.json({ orders });
 });
 
-app.post('/api/admin/orders/:id/status', async (req, res) => {
+app.post('/api/admin/orders/:id/status', (req, res) => withPawLock(async () => {
     const user = await getSessionUser(req);
     if (!user) {
         return res.status(401).json({ error: 'unauthorized' });
@@ -2637,6 +2786,9 @@ app.post('/api/admin/orders/:id/status', async (req, res) => {
     }
 
     const { status, tracking_number } = req.body;
+    if (status !== undefined && !['pending', 'shipped', 'cancelled'].includes(status)) {
+        return res.status(400).json({ error: 'invalid_status' });
+    }
     const orders = await loadOrders();
     const order = orders.find(o => o.id === req.params.id);
     if (!order) {
@@ -2644,8 +2796,11 @@ app.post('/api/admin/orders/:id/status', async (req, res) => {
     }
 
     const oldStatus = order.status;
+    if (oldStatus === 'cancelled' && status && status !== 'cancelled') {
+        return res.status(400).json({ error: 'order_cancelled', message: 'Cancelled orders were already refunded and can not be reopened.' });
+    }
     if (status) order.status = status;
-    if (tracking_number !== undefined) order.tracking_number = tracking_number;
+    if (tracking_number !== undefined) order.tracking_number = str(tracking_number, 200);
     order.updated_at = new Date().toISOString();
 
     if (status === 'cancelled' && oldStatus !== 'cancelled') {
@@ -2678,7 +2833,7 @@ app.post('/api/admin/orders/:id/status', async (req, res) => {
 
     await saveOrders(orders);
     res.json({ ok: true, order });
-});
+}));
 
 app.get('/api/admin/orders/export', async (req, res) => {
     const user = await getSessionUser(req);
@@ -2691,19 +2846,24 @@ app.get('/api/admin/orders/export', async (req, res) => {
 
     const orders = await loadOrders();
     const headers = ['Order ID', 'Date', 'Maker Name', 'Email', 'Item', 'Variant', 'Qty', 'Paws', 'Status', 'Tracking', 'Address', 'Notes'];
+    const cell = v => {
+        let s = String(v ?? '');
+        if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+        return `"${s.replace(/"/g, '""')}"`;
+    };
     const rows = orders.map(o => [
         o.id,
         o.created_at,
-        `"${(o.user_name || '').replace(/"/g, '""')}"`,
-        `"${(o.user_email || '').replace(/"/g, '""')}"`,
-        `"${(o.item_name || '').replace(/"/g, '""')}"`,
-        `"${(o.variant || '').replace(/"/g, '""')}"`,
+        cell(o.user_name),
+        cell(o.user_email),
+        cell(o.item_name),
+        cell(o.variant),
         o.quantity,
         o.total_paws,
         o.status,
-        `"${(o.tracking_number || '').replace(/"/g, '""')}"`,
-        `"${(o.address || '').replace(/"/g, '""')}"`,
-        `"${(o.notes || '').replace(/"/g, '""')}"`
+        cell(o.tracking_number),
+        cell(o.address),
+        cell(o.notes)
     ]);
 
     const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
@@ -2738,7 +2898,7 @@ app.get('/api/admin/paws/ledger', async (req, res) => {
     });
 });
 
-app.post('/api/admin/paws/adjust', async (req, res) => {
+app.post('/api/admin/paws/adjust', (req, res) => withPawLock(async () => {
     const user = await getSessionUser(req);
     if (!user) {
         return res.status(401).json({ error: 'unauthorized' });
@@ -2749,7 +2909,7 @@ app.post('/api/admin/paws/adjust', async (req, res) => {
 
     const userId = req.body.userId || req.body.user_id;
     const amount = parseInt(req.body.delta !== undefined ? req.body.delta : req.body.amount, 10);
-    const note = (req.body.note || req.body.reason || '').trim();
+    const note = str(req.body.note) || str(req.body.reason);
     if (!userId || isNaN(amount) || amount === 0) {
         return res.status(400).json({ error: 'invalid_adjustment' });
     }
@@ -2770,10 +2930,10 @@ app.post('/api/admin/paws/adjust', async (req, res) => {
         note || `Admin manual adjustment by ${user.name || 'Admin'}`
     );
 
-    res.json({ ok: true, user: users[idx], entry });
-});
+    res.json({ ok: true, user: publicUser(users[idx]), entry });
+}));
 
-app.post('/api/dev/grant-paws', async (req, res) => {
+app.post('/api/dev/grant-paws', (req, res) => withPawLock(async () => {
     let user = await getSessionUser(req);
     if (!user) {
         return res.status(401).json({ error: 'unauthorized' });
@@ -2789,15 +2949,15 @@ app.post('/api/dev/grant-paws', async (req, res) => {
         await recordLedger(users[idx].id, 10, 'dev_faucet', 'Dev shortcut (+10 paws)');
         user = users[idx];
     }
-    res.json({ ok: true, user });
-});
+    res.json({ ok: true, user: publicUser(user) });
+}));
 
 app.post('/api/dev/toggle-role', async (req, res) => {
     const user = await getSessionUser(req);
     if (!user) {
         return res.status(401).json({ error: 'unauthorized' });
     }
-    if (!isAdminUser(user) && user.role !== 'Admin') {
+    if (!isAdminUser(user)) {
         return res.status(403).json({ error: 'forbidden_admin_only' });
     }
 
@@ -2806,12 +2966,15 @@ app.post('/api/dev/toggle-role', async (req, res) => {
     if (idx !== -1) {
         users[idx].role = users[idx].role === 'Admin' ? 'Maker' : 'Admin';
         await saveUsers(users);
-        return res.json({ ok: true, role: users[idx].role, user: users[idx] });
+        return res.json({ ok: true, role: users[idx].role, user: publicUser(users[idx]) });
     }
     res.status(404).json({ error: 'user_not_found' });
 });
 
 app.get('/logout', async (req, res) => {
+    if (req.get('sec-fetch-site') === 'cross-site') {
+        return res.redirect('/');
+    }
     const token = req.cookies.paw_session;
     if (token) {
         const sessions = await loadSessions();
@@ -2826,10 +2989,28 @@ app.get('/favicon.ico', (req, res) => {
     res.sendFile(path.resolve('images', 'paw-prize.png'));
 });
 
-app.use('/uploads/screenshots', express.static(UPLOADS_DIR));
-app.use(express.static(path.resolve('.')));
+app.use('/uploads/screenshots', express.static(UPLOADS_DIR, {
+    setHeaders: res => res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; sandbox")
+}));
+
+const PUBLIC_FILES = new Set(['index.html', 'dashboard.html', '404.html', 'style.css', 'faq.js', 'intro.js', 'pathway.js', 'tail.js', 'bg.jpg', 'main.ttf', 'Paw.otf', 'fredoka-regular.ttf', 'fredoka-semibold.ttf']);
+app.use('/images', express.static(path.resolve('images')));
+app.get('/', (req, res) => res.sendFile(path.resolve('index.html')));
+app.get('/:file', (req, res, next) => {
+    if (!PUBLIC_FILES.has(req.params.file)) return next();
+    res.sendFile(path.resolve(req.params.file));
+});
 app.use((req, res) => {
     res.status(404).sendFile(path.resolve('404.html'));
+});
+app.use((err, req, res, next) => {
+    const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+    if (status === 500) console.error('Request error:', err);
+    res.status(status).json({ error: status === 500 ? 'server_error' : 'bad_request' });
+});
+
+process.on('unhandledRejection', err => {
+    console.error('Unhandled rejection:', err);
 });
 
 if (!process.env.VERCEL) {

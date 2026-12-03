@@ -3079,7 +3079,7 @@
                             ${orders.map(ord => `
                                 <div style="background-color: #fffaf2; border: 2px solid #211d1b; border-radius: 16px; padding: 14px 16px; display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
                                     <div style="display: flex; align-items: center; gap: 14px; min-width: 220px;">
-                                        <img src="${ord.item_image || 'images/catears.jpg'}" style="width: 54px; height: 54px; border-radius: 12px; border: 2px solid #211d1b; object-fit: contain; background: #fff;" alt="">
+                                        <img src="${escapeHtml(ord.item_image || 'images/catears.jpg')}" style="width: 54px; height: 54px; border-radius: 12px; border: 2px solid #211d1b; object-fit: contain; background: #fff;" alt="">
                                         <div>
                                             <div style="font-weight: 700; font-size: 16px; color: #211d1b; text-transform: capitalize;">${escapeHtml(ord.item_name)}</div>
                                             <div style="font-size: 12px; color: #7a6e66; margin-top: 2px;">
@@ -3536,10 +3536,10 @@
                         tbody.innerHTML = people.map(p => `
                             <tr>
                                 <td style="display: flex; align-items: center; gap: 8px;">
-                                    <img src="${p.avatar_url || 'images/rex_main_front.png'}" style="width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
-                                    <span style="font-weight: 600;">${p.name || 'Maker'}</span>
+                                    <img src="${escapeHtml(p.avatar_url || 'images/rex_main_front.png')}" style="width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
+                                    <span style="font-weight: 600;">${escapeHtml(p.name || 'Maker')}</span>
                                 </td>
-                                <td>${p.email || '—'}</td>
+                                <td>${escapeHtml(p.email || '—')}</td>
                                 <td><span class="role-badge ${(p.role || 'maker').toLowerCase()}">${p.role || 'Maker'}</span></td>
                                 <td style="font-weight: 700;"><img src="images/paw-print-icon.png" class="paw-icon" alt=""> ${p.pawprints ?? 0}</td>
                                 <td>${(p.hackatime_hours || 0).toFixed(1)}h</td>
@@ -3655,11 +3655,11 @@
                         <div class="shop-card" onclick="openShopDetailModal('${item.id}')">
                             <img src="images/shop-item-card.png" class="shop-card-frame" alt="">
                             <div class="shop-card-window">
-                                <img src="${item.image}" class="shop-card-thumb" alt="${item.name}">
+                                <img src="${escapeHtml(item.image)}" class="shop-card-thumb" alt="${escapeHtml(item.name)}">
                             </div>
                             <div class="shop-card-body">
                                 <div>
-                                    <h3 class="shop-card-title">${item.name}</h3>
+                                    <h3 class="shop-card-title">${escapeHtml(item.name)}</h3>
                                     <div class="shop-card-cost"><img src="images/paw-print-icon.png" class="paw-icon" alt=""> ${item.price} paws (~${item.hours} hrs)</div>
                                 </div>
                                 <button type="button" class="shop-card-btn ${btnClass}">
@@ -3684,7 +3684,7 @@
                 document.getElementById('shopModalQty').textContent = '1';
 
                 const variantSelect = document.getElementById('shopModalVariant');
-                variantSelect.innerHTML = (item.variants || ['Default']).map(v => `<option value="${v}">${v}</option>`).join('');
+                variantSelect.innerHTML = (item.variants || ['Default']).map(v => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
 
                 const addressInput = document.getElementById('shopModalAddress');
                 if (addressInput) {
@@ -3841,19 +3841,19 @@
                                     </td>
                                     <td>
                                         <div style="display: flex; align-items: center; gap: 8px;">
-                                            <img src="${ord.user_avatar || 'images/rex_main_front.png'}" style="width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
+                                            <img src="${escapeHtml(ord.user_avatar || 'images/rex_main_front.png')}" style="width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
                                             <div>
-                                                <div style="font-weight: 700;">${ord.user_name || 'Maker'}</div>
-                                                <div style="font-size: 11px; color: #777;">${ord.user_email || '—'}</div>
+                                                <div style="font-weight: 700;">${escapeHtml(ord.user_name || 'Maker')}</div>
+                                                <div style="font-size: 11px; color: #777;">${escapeHtml(ord.user_email || '—')}</div>
                                             </div>
                                         </div>
                                     </td>
                                     <td>
                                         <div style="display: flex; align-items: center; gap: 8px;">
-                                            <img src="${ord.item_image || 'images/catears.jpg'}" style="width: 32px; height: 32px; border-radius: 8px; border: 1.5px solid #211d1b; object-fit: contain; background: #fff;" alt="">
+                                            <img src="${escapeHtml(ord.item_image || 'images/catears.jpg')}" style="width: 32px; height: 32px; border-radius: 8px; border: 1.5px solid #211d1b; object-fit: contain; background: #fff;" alt="">
                                             <div>
-                                                <div style="font-weight: 700; text-transform: capitalize;">${ord.item_name}</div>
-                                                <div style="font-size: 11.5px; color: #666;">${ord.variant} (${ord.quantity}x) &bull; <img src="images/paw-print-icon.png" class="paw-icon" alt=""> ${ord.total_paws} paws</div>
+                                                <div style="font-weight: 700; text-transform: capitalize;">${escapeHtml(ord.item_name)}</div>
+                                                <div style="font-size: 11.5px; color: #666;">${escapeHtml(ord.variant)} (${ord.quantity}x) &bull; <img src="images/paw-print-icon.png" class="paw-icon" alt=""> ${ord.total_paws} paws</div>
                                             </div>
                                         </div>
                                     </td>
@@ -4215,7 +4215,7 @@
                     return `
                         <label style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: #fff8f0; border: 1.5px solid #d9c7b8; border-radius: 8px; cursor: pointer; user-select: none;">
                             <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
-                                <input type="checkbox" value="${escapeHtml(p.name)}" ${checked ? 'checked' : ''} onchange="toggleModalHtProject('${escapeHtml(p.name)}', this.checked)" style="accent-color: #ff8c37; width: 16px; height: 16px; cursor: pointer;">
+                                <input type="checkbox" value="${escapeHtml(p.name)}" ${checked ? 'checked' : ''} onchange="toggleModalHtProject(this.value, this.checked)" style="accent-color: #ff8c37; width: 16px; height: 16px; cursor: pointer;">
                                 <span style="font-weight: 600; font-size: 13px; color: #211d1b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(p.name)}</span>
                                 ${langBadge}
                             </div>
@@ -4597,7 +4597,7 @@
                         <div class="project-card">
                             ${screenshotHtml}
                             <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 2px;">
-                                <img src="${p.maker_avatar || p.user_avatar || 'images/rex_main_front.png'}" style="width: 24px; height: 24px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
+                                <img src="${escapeHtml(p.maker_avatar || p.user_avatar || 'images/rex_main_front.png')}" style="width: 24px; height: 24px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
                                 <span style="font-size: 12px; font-weight: 700; color: #211d1b;">${escapeHtml(p.maker_name || p.user_name || 'Maker')}</span>
                             </div>
                             <div style="font-family: 'Fredoka', sans-serif; font-weight: 700; font-size: 18px; color: #211d1b; line-height: 1.25;">
@@ -4656,7 +4656,7 @@
                                     </td>
                                     <td>
                                         <div style="display: flex; align-items: center; gap: 8px;">
-                                            <img src="${s.maker_avatar || s.user_avatar || 'images/rex_main_front.png'}" style="width: 24px; height: 24px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
+                                            <img src="${escapeHtml(s.maker_avatar || s.user_avatar || 'images/rex_main_front.png')}" style="width: 24px; height: 24px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
                                             <div>
                                                 <div style="font-weight: 600; font-size: 12px;">${escapeHtml(s.maker_name || s.user_name || 'Maker')}</div>
                                                 <div style="font-size: 10.5px; color: #777;">${escapeHtml(s.maker_email || s.user_email || '—')}</div>
@@ -5006,7 +5006,7 @@
                             <tr>
                                 <td>
                                     <div style="display: flex; align-items: center; gap: 10px;">
-                                        <img src="${item.image || 'images/catears.jpg'}" style="width: 36px; height: 36px; border-radius: 8px; border: 1.5px solid #211d1b; object-fit: contain; background: #fff;" alt="">
+                                        <img src="${escapeHtml(item.image || 'images/catears.jpg')}" style="width: 36px; height: 36px; border-radius: 8px; border: 1.5px solid #211d1b; object-fit: contain; background: #fff;" alt="">
                                         <div>
                                             <div style="font-weight: 700; text-transform: capitalize;">${escapeHtml(item.name)}</div>
                                             <div style="font-size: 11px; color: #7a6e66;">Item #${item.number || '00'}</div>
@@ -5015,7 +5015,7 @@
                                 </td>
                                 <td style="font-weight: 700; color: #ff8c37;"><img src="images/paw-print-icon.png" class="paw-icon" alt="" style="width: 14px; height: 14px; vertical-align: -2px; margin-right: 2px;"> ${item.price} paws</td>
                                 <td>${item.hours}h</td>
-                                <td style="font-size: 12px; color: #666; max-width: 180px;">${Array.isArray(item.variants) ? item.variants.join(', ') : 'Default'}</td>
+                                <td style="font-size: 12px; color: #666; max-width: 180px;">${escapeHtml(Array.isArray(item.variants) ? item.variants.join(', ') : 'Default')}</td>
                                 <td>
                                     <span class="status-pill ${inStock ? 'approved' : 'rejected'}">${inStock ? 'In Stock' : 'Sold Out'}</span>
                                 </td>
@@ -5174,7 +5174,7 @@
                                 </td>
                                 <td>
                                     <div style="display: flex; align-items: center; gap: 8px;">
-                                        <img src="${tx.user_avatar || 'images/rex_main_front.png'}" style="width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
+                                        <img src="${escapeHtml(tx.user_avatar || 'images/rex_main_front.png')}" style="width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid #211d1b; object-fit: contain; background: #fff8f0;" alt="">
                                         <span style="font-weight: 600; font-size: 12px;">${escapeHtml(tx.user_name || 'Maker')}</span>
                                     </div>
                                 </td>
